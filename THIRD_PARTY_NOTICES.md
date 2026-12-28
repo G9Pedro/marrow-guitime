@@ -13,7 +13,7 @@ endorsed by, or affiliated with the upstream author or Mojang Studios.
 
 ## Included upstream material
 
-Upstream's `icon.png`, `exclamation.png`, `exclamation_2.png` and `phantom.png`, under
+Upstream's `exclamation.png`, `exclamation_2.png` and `phantom.png`, under
 `assets/guitime/`. Upstream's copied clock frames are not included; Minecraft's clock item is drawn.
 
 All `.blood` files were written new in Blood after the behaviour of the upstream mod. No Java source or
