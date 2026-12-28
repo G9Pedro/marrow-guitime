@@ -1,0 +1,22 @@
+{
+  "config.guitime.title": "GUI Time",
+  "config.guitime.corner": "HUD Corner",
+  "config.guitime.corner.tooltip": "Where the clock stands.",
+  "config.guitime.displayMode": "Display Mode",
+  "config.guitime.displayMode.tooltip": "Clock, digital time, both or neither.",
+  "config.guitime.showSleepIndicator": "Sleep Indicator",
+  "config.guitime.showSleepIndicator.tooltip": "A red ! when you can sleep.",
+  "config.guitime.showPhantomIndicator": "Phantom Indicator",
+  "config.guitime.showPhantomIndicator.tooltip": "A phantom at night when you have not slept for long.",
+  "config.guitime.phantomThresholdTicks": "Phantom Threshold",
+  "config.guitime.phantomThresholdTicks.tooltip": "Ticks without sleep before the phantom shows.",
+  "config.guitime.corner.top_left": "Top Left",
+  "config.guitime.corner.top_right": "Top Right",
+  "config.guitime.corner.top_center": "Top Center",
+  "config.guitime.corner.bottom_left": "Bottom Left",
+  "config.guitime.corner.bottom_right": "Bottom Right",
+  "config.guitime.displayMode.none": "None",
+  "config.guitime.displayMode.icon_only": "Icon Only",
+  "config.guitime.displayMode.time_only": "Time Only",
+  "config.guitime.displayMode.both": "Both"
+}

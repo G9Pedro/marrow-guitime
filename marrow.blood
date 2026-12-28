@@ -1,0 +1,23 @@
+// Unofficial Marrow port of Haage001/GUI-Time (CC0-1.0).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "guitime"
+    name: "GUI Time (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "A clock in a screen corner with a sign when you can sleep. Unofficial Marrow port of GUI Time."
+    side: .Client
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT / CC0-1.0"
+    authors: ["G9Pedro", "Haage (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-guitime"
+    homepage: "https://github.com/G9Pedro/marrow-guitime"
+    issues: "https://github.com/G9Pedro/marrow-guitime/issues"
+    icon: "assets/guitime/icon.png"
+    namespaces: ["guitime"]
+    caps: [.WorldRead, .Hud, .Assets, .Save]
+    hooks: [.Init, .ClientTick, .HudPhase, .ConfigReload, .Shutdown]
+    has_config_screen: true
+    client_config: ["corner", "displayMode", "showSleepIndicator", "showPhantomIndicator", "phantomThresholdTicks"]
+    deps: []
+}

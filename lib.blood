@@ -1,0 +1,338 @@
+namespace guitime
+
+// The clock in a screen corner, with a sign when you can sleep and one when phantoms are due.
+// Written new in Blood after the behaviour of Haage001/GUI-Time (CC0-1.0).
+
+priv const DAY: i64 = 24000i64
+priv const OVERWORLD: i32 = 0i32
+priv const MARGIN: i32 = 10i32
+priv const GAP: i32 = 2i32
+priv const ICON: i32 = 16i32
+priv const SIGN: i32 = 6i32
+priv const PHANTOM: i32 = 10i32
+/// The warning signs are 22 pixels high and drawn 16 high, as upstream does.
+priv const SIGN_FILE_HEIGHT: i32 = 22i32
+priv const WHITE: u32 = 0xFFFF_FFFFu32
+/// The counted time is saved every five seconds.
+pub const SAVE_EVERY: u32 = 100u32
+/// Game time can only jump this far between two client ticks in one world.
+priv const MAX_STEP: i64 = 1200i64
+
+pub const TOP_LEFT: u8 = 0u8
+pub const TOP_RIGHT: u8 = 1u8
+pub const TOP_CENTER: u8 = 2u8
+pub const BOTTOM_LEFT: u8 = 3u8
+pub const BOTTOM_RIGHT: u8 = 4u8
+
+/// Upstream's options.
+@derive(Copy)
+pub struct Config {
+    pub corner: u8
+    pub icon: bool
+    pub time: bool
+    pub sleep_sign: bool
+    pub phantom_sign: bool
+    pub phantom_ticks: i64
+}
+
+/// What the client keeps.
+pub struct State {
+    pub cfg: Config
+    /// Ticks in this world since the player last slept or died.
+    pub awake: u64
+    /// The saved count of this world has been read.
+    pub loaded: bool
+    /// Ticks counted since the last save.
+    pub unsaved: u32
+    /// Game time of the last tick, `-1` for none.
+    pub last_game: i64
+    /// Overworld clock minus game time, for the other dimensions.
+    pub clock_offset: i64
+    /// The minute of the day `text` shows.
+    pub minute: i64
+    pub text: str
+    /// Width of `00:00`, `0` until measured.
+    pub text_width: i32
+}
+
+priv fn defaults() -> Config {
+    Config { corner: BOTTOM_RIGHT, icon: true, time: true, sleep_sign: true, phantom_sign: false, phantom_ticks: 72_000i64 }
+}
+
+priv fn new_state() -> State {
+    State { cfg: defaults(), awake: 0u64, loaded: false, unsaved: 0u32, last_game: -1i64, clock_offset: 0i64, minute: -1i64, text: "", text_width: 0i32 }
+}
+
+priv fn fresh() -> std.Box<State> {
+    std.Box.new<State>(new_state())
+}
+
+/// The settings screen.
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("guitime")
+    content.CfgSchema.add(mut s, content.CfgField.choice("corner", ["top_left", "top_right", "top_center", "bottom_left", "bottom_right"], "bottom_right"))
+    content.CfgSchema.add(mut s, content.CfgField.choice("displayMode", ["none", "icon_only", "time_only", "both"], "both"))
+    content.CfgSchema.add(mut s, content.CfgField.flag("showSleepIndicator", true))
+    content.CfgSchema.add(mut s, content.CfgField.flag("showPhantomIndicator", false))
+    content.CfgSchema.add(mut s, content.CfgField.int("phantomThresholdTicks", 0i64, 2_000_000_000i64, 72_000i64))
+    s
+}
+
+priv fn read_config() -> Config needs { marrow.Save } {
+    let corner: str = marrow.Save.cfg_get("corner", "bottom_right")
+    let mode: str = marrow.Save.cfg_get("displayMode", "both")
+    Config {
+        corner: if corner == "top_left" { TOP_LEFT } else if corner == "top_right" { TOP_RIGHT } else if corner == "top_center" { TOP_CENTER } else if corner == "bottom_left" { BOTTOM_LEFT } else { BOTTOM_RIGHT }
+        icon: mode == "icon_only" || mode == "both"
+        time: mode == "time_only" || mode == "both"
+        sleep_sign: marrow.cfg_bool("showSleepIndicator", true)
+        phantom_sign: marrow.cfg_bool("showPhantomIndicator", false)
+        phantom_ticks: std.f32.clamp(marrow.cfg_f32("phantomThresholdTicks", 72000.0f32), 0.0f32, 2_000_000_000.0f32).to_i64()
+    }
+}
+
+/// Upstream's times of day when a bed can be used.
+@budget(max_heap_allocs: 0)
+pub fn can_sleep(day: i64, raining: bool, thunder: bool) -> bool {
+    thunder || (raining && (day >= 12030i64 || day <= 0i64)) || (!raining && day >= 12540i64 && day <= 23458i64)
+}
+
+/// The fifty seconds before a bed can be used.
+@budget(max_heap_allocs: 0)
+pub fn sleep_soon(day: i64, raining: bool, thunder: bool) -> bool {
+    if thunder || can_sleep(day, raining, thunder) {
+        return false
+    }
+    if raining { day >= 11030i64 && day < 12030i64 } else { day >= 11530i64 && day < 12540i64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn night(day: i64) -> bool {
+    day >= 12540i64 && day <= 23458i64
+}
+
+/// Minutes since midnight: day tick 0 is six in the morning.
+@budget(max_heap_allocs: 0)
+pub fn minute_of_day(day: i64) -> i64 {
+    (day + 6000i64) % DAY * 60i64 / 1000i64
+}
+
+/// `hh:mm`.
+pub fn clock_text(minute: i64) -> str {
+    let h: i64 = minute / 60i64
+    let m: i64 = minute % 60i64
+    let hz: str = if h < 10i64 { "0" } else { "" }
+    let mz: str = if m < 10i64 { "0" } else { "" }
+    "$hz$h:$mz$m"
+}
+
+priv fn blob_key() -> u64 {
+    marrow.channel_hash("guitime:awake")
+}
+
+/// Reads this world's count. Leaves `loaded` off while the world's files are not there yet.
+priv fn load(mut st: State) needs { marrow.Save } {
+    let raw: [u8; 8] = [0u8; 8]
+    let n: i64 = marrow.Save.load_blob(blob_key(), mut raw)
+    if n <= -2i64 {
+        return
+    }
+    st.loaded = true
+    st.awake = 0u64
+    if n == 8i64 {
+        for i in 0u64..8u64 {
+            st.awake = st.awake | (raw[i].to_u64() << (i * 8u64).to_u32())
+        }
+    }
+}
+
+priv fn store(mut st: State) needs { marrow.Save } {
+    let raw: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        raw[i] = ((st.awake >> (i * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+    if marrow.Save.save_blob(blob_key(), raw) {
+        st.unsaved = 0u32
+    }
+}
+
+/// One client tick in a world at `game` time. Sleeping and dying start the count again,
+/// as they do for Minecraft's phantoms. A paused game has no new game time and adds nothing.
+priv fn count(mut st: State, game: i64, rested: bool) needs { marrow.Save } {
+    if !st.loaded {
+        load(mut st)
+        if !st.loaded {
+            return
+        }
+        st.unsaved = 0u32
+        st.last_game = game
+    }
+    let step: i64 = game - st.last_game
+    st.last_game = game
+    if rested {
+        if st.awake != 0u64 {
+            st.awake = 0u64
+            store(mut st)
+        }
+        return
+    }
+    if step <= 0i64 || step > MAX_STEP {
+        return
+    }
+    st.awake += step.to_u64()
+    st.unsaved += step.to_i32().to_u32()
+    if st.unsaved >= SAVE_EVERY {
+        store(mut st)
+    }
+}
+
+priv fn claim() -> Option<marrow.StateLease<std.Box<State>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<State>>() { fresh() }
+}
+
+priv fn reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    v[0u64].cfg = read_config()
+}
+
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    reload()
+}
+
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    reload()
+}
+
+/// Counts the time awake and keeps the overworld clock.
+pub fn on_client_tick() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let .Some(world) = marrow.WorldRead.world_info(dim) else {
+        // Out of the world: the next one has its own count.
+        v[0u64].loaded = false
+        return
+    }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else { return }
+    if marrow.WorldRead.world_info(OVERWORLD) is .Some(over) {
+        v[0u64].clock_offset = over.day_time - over.game_time
+    }
+    let rested: bool = (vitals.flags & (marrow.PLAYER_FLAG_SLEEPING | marrow.PLAYER_FLAG_DEAD)) != 0u32
+    count(mut v[0u64], world.game_time, rested)
+}
+
+/// One of upstream's images: `src_h` rows of the file drawn `w` by `h` large.
+priv fn image(name: str, x: i32, y: i32, w: i32, h: i32, src_h: i32) needs { marrow.Ui } {
+    let _: bool = marrow.Ui.sprite(marrow.channel_hash(name), marrow.rect(0.0f32, 0.0f32, w.to_f32(), src_h.to_f32()), marrow.rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()), WHITE)
+}
+
+/// Minecraft's clock item, which turns with the time by itself.
+priv fn clock(x: i32, y: i32) needs { marrow.Ui } {
+    let view: marrow.ItemView = marrow.item_view_empty()
+    view.id = "minecraft:clock"
+    view.count = 1u32
+    marrow.Ui.item_ex("", view, marrow.rect(x.to_f32(), y.to_f32(), 16.0f32, 16.0f32), WHITE, 0u8)
+}
+
+/// What a frame shows.
+priv struct Shown {
+    priv sign: str
+    priv phantom: bool
+}
+
+priv fn draw(st: State, shown: Shown, overworld: bool, width: i32, height: i32) needs { marrow.Ui } {
+    let cfg: Config = st.cfg
+    let sign_w: i32 = if cfg.sleep_sign && overworld { SIGN } else { 0i32 }
+    let group: i32 = (if cfg.icon { ICON } else { 0i32 })
+        + (if cfg.phantom_sign { GAP + PHANTOM } else { 0i32 })
+        + (if sign_w > 0i32 { GAP + sign_w } else { 0i32 })
+        + (if cfg.time { GAP + st.text_width } else { 0i32 })
+    let right: bool = cfg.corner == TOP_RIGHT || cfg.corner == BOTTOM_RIGHT
+    let x: i32 = if right {
+        width - MARGIN - group
+    } else if cfg.corner == TOP_CENTER {
+        (width - group) / 2i32
+    } else {
+        MARGIN
+    }
+    let y: i32 = if cfg.corner == BOTTOM_LEFT || cfg.corner == BOTTOM_RIGHT { height - MARGIN - ICON } else { MARGIN }
+    // The right hand corners have the same parts in the other order, the clock at the edge.
+    if right {
+        if cfg.time {
+            marrow.Ui.glyph_run("", st.text, x.to_f32(), (y + 4i32).to_f32(), 0u8, 1.0f32, WHITE, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+            x += st.text_width + GAP
+        }
+    } else {
+        if cfg.icon {
+            clock(x, y)
+            x += ICON + GAP
+        }
+        if shown.phantom {
+            image("guitime:phantom", x, y, PHANTOM, PHANTOM, PHANTOM)
+            x += PHANTOM + GAP
+        }
+    }
+    if sign_w > 0i32 && !shown.sign.is_empty() {
+        image(shown.sign, x, y, SIGN, ICON, SIGN_FILE_HEIGHT)
+    }
+    x += sign_w + GAP
+    if right {
+        if shown.phantom {
+            image("guitime:phantom", x, y, PHANTOM, PHANTOM, PHANTOM)
+            x += PHANTOM + GAP
+        }
+        if cfg.icon {
+            clock(x, y)
+        }
+    } else if cfg.time {
+        marrow.Ui.glyph_run("", st.text, x.to_f32(), (y + 4i32).to_f32(), 0u8, 1.0f32, WHITE, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    }
+}
+
+/// Draws after the hotbar.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_POST_HOTBAR_DECORATIONS {
+        return
+    }
+    if marrow.Ui.hud_bars() is .Some(bars) && (bars.flags & marrow.HUD_BAR_FLAG_HUD_HIDDEN) != 0u32 {
+        return
+    }
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let .Some(world) = marrow.WorldRead.world_info(dim) else { return }
+    let .Some(lease) = claim() else { return }
+    defer marrow.state_release<std.Box<State>>(move lease)
+    let v: [State] = std.Box.view_of_mut<State>(mut lease.value)
+    let overworld: bool = dim == OVERWORLD
+    let clock_time: i64 = if overworld { world.day_time } else { world.game_time + v[0u64].clock_offset }
+    let day: i64 = ((clock_time % DAY) + DAY) % DAY
+    let minute: i64 = minute_of_day(day)
+    if v[0u64].minute != minute {
+        v[0u64].minute = minute
+        v[0u64].text = clock_text(minute)
+    }
+    if v[0u64].text_width == 0i32 {
+        v[0u64].text_width = std.f32.ceil(marrow.Ui.measure_text("00:00", 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)).to_i64().to_i32()
+    }
+    // Minecraft calls it rain from 0.2 and thunder from 0.9.
+    let raining: bool = overworld && world.rain > 0.2f32
+    let thunder: bool = overworld && world.thunder * world.rain > 0.9f32
+    let sign: str = if !overworld {
+        ""
+    } else if sleep_soon(day, raining, thunder) {
+        "guitime:exclamation_2"
+    } else if can_sleep(day, raining, thunder) {
+        "guitime:exclamation"
+    } else {
+        ""
+    }
+    let phantom: bool = v[0u64].cfg.phantom_sign && overworld && night(day) && v[0u64].awake >= v[0u64].cfg.phantom_ticks.to_u64()
+    draw(v[0u64], Shown { sign, phantom }, overworld, ctx.gui_width, ctx.gui_height)
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop_client<std.Box<State>>()
+}

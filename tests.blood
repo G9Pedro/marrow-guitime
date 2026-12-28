@@ -1,0 +1,231 @@
+namespace guitime
+
+priv fn h(id: str) -> u64 { marrow.channel_hash(id) }
+
+priv struct Seen {
+    /// `name@x,y` for every image and the clock, then the text.
+    priv parts: str
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _: ai.EntityId = marrow.sim_add_player(s, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    player(s, 0u32)
+    s
+}
+
+priv fn player(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, flags: u32) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.flags = flags
+    marrow.sim_set_player_vitals(s, marrow.LOCAL_PLAYER_ID, .Some(v))
+}
+
+priv fn sky(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, game: i64, day: i64, rain: f32, thunder: f32) {
+    let w: marrow.WorldInfo = marrow.world_info_empty()
+    w.game_time = game
+    w.day_time = day
+    w.rain = rain
+    w.thunder = thunder
+    marrow.sim_set_world_info(s, 0i32, w)
+}
+
+priv fn tick(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_client_tick() }
+}
+
+/// Ticks at game times `from + 1 ..= from + n`.
+priv fn pass(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, from: i64, n: i64) {
+    for i in 1i64..n + 1i64 {
+        sky(s, from + i, 0i64, 0.0f32, 0.0f32)
+        tick(s)
+    }
+}
+
+priv fn awake(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    provide { marrow.SimHost(s) } {
+        let .Some(lease) = claim() else { return 0u64 }
+        defer marrow.state_release<std.Box<State>>(move lease)
+        std.Box.view_of_mut<State>(mut lease.value)[0u64].awake
+    }
+}
+
+priv fn set(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, value: str) {
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(key, value)
+        on_config_reload()
+    }
+}
+
+/// One frame of a 640 by 360 screen.
+priv fn frame(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str {
+    let ctx: marrow.HudPhaseContext = marrow.hud_phase_context_empty(marrow.HUD_PHASE_POST_HOTBAR_DECORATIONS)
+    ctx.gui_width = 640i32
+    ctx.gui_height = 360i32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.hud_phase_ctx = .Some(ctx)
+        st.glyphs.clear()
+        st.sprite_draws.clear()
+        st.item_draws.clear()
+    })
+    provide { marrow.SimHost(s) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+        let out: str = ""
+        for d in st.item_draws {
+            out.push("${d.stack.id}@${d.bounds.x.to_i64()},${d.bounds.y.to_i64()};")
+        }
+        for d in st.sprite_draws {
+            let name: str = if d.sprite_key == h("guitime:exclamation") {
+                "can"
+            } else if d.sprite_key == h("guitime:exclamation_2") {
+                "soon"
+            } else {
+                "phantom"
+            }
+            out.push("$name@${d.dst.x.to_i64()},${d.dst.y.to_i64()};")
+        }
+        for g in st.glyphs {
+            out.push("${g.content}@${g.x.to_i64()},${g.y.to_i64()};")
+        }
+        out
+    })
+}
+
+priv fn start(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_init() }
+}
+
+priv fn stop(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+/// What the frame at day tick `day` shows before the time text.
+priv fn signs(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, day: i64, rain: f32, thunder: f32) -> str {
+    sky(s, 0i64, day, rain, thunder)
+    let out: str = frame(s)
+    if out.contains("can@") { "can" } else if out.contains("soon@") { "soon" } else { "" }
+}
+
+test "the clock item and the time stand in the bottom right corner" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    sky(s, 0i64, 6500i64, 0.0f32, 0.0f32)
+    let out: str = frame(s)
+    assert out.contains("minecraft:clock@")
+    assert out.contains("12:30@")
+    // The text comes first, then room for the sign, then the clock ten pixels from the edge.
+    assert out.contains("minecraft:clock@614,334;")
+    stop(s)
+}
+
+test "the warning sign follows upstream's times of day and weather" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    assert signs(s, 11529i64, 0.0f32, 0.0f32) == ""
+    assert signs(s, 11530i64, 0.0f32, 0.0f32) == "soon"
+    assert signs(s, 12540i64, 0.0f32, 0.0f32) == "can"
+    assert signs(s, 23458i64, 0.0f32, 0.0f32) == "can"
+    assert signs(s, 23459i64, 0.0f32, 0.0f32) == ""
+    assert signs(s, 11030i64, 1.0f32, 0.0f32) == "soon"
+    assert signs(s, 12030i64, 1.0f32, 0.0f32) == "can"
+    assert signs(s, 1000i64, 1.0f32, 1.0f32) == "can"
+    assert signs(s, 1000i64, 0.1f32, 1.0f32) == ""
+    // A drizzle below Minecraft's threshold is still dry weather.
+    assert signs(s, 12030i64, 0.1f32, 0.0f32) == "soon"
+    set(s, "showSleepIndicator", "false")
+    assert signs(s, 13000i64, 0.0f32, 0.0f32) == ""
+    stop(s)
+}
+
+test "the corner and the parts follow the settings" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    set(s, "corner", "top_left")
+    sky(s, 0i64, 13000i64, 0.0f32, 0.0f32)
+    assert frame(s).contains("minecraft:clock@10,10;can@28,10;19:00@36,14;")
+    set(s, "displayMode", "time_only")
+    assert frame(s).contains("can@10,10;19:00@18,14;")
+    assert !frame(s).contains("minecraft:clock")
+    set(s, "displayMode", "none")
+    assert frame(s) == "can@10,10;"
+    set(s, "corner", "bottom_left")
+    assert frame(s) == "can@10,334;"
+    stop(s)
+}
+
+test "outside the overworld the time goes on and there is no sign" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    sky(s, 100i64, 13000i64, 0.0f32, 0.0f32)
+    tick(s)
+    // The player goes to the Nether, and only the Nether is known from there.
+    marrow.sim_clear_world_info(s)
+    let w: marrow.WorldInfo = marrow.world_info_empty()
+    w.game_time = 1100i64
+    marrow.sim_set_world_info(s, -1i32, w)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| { st.dim = -1i32 })
+    let out: str = frame(s)
+    assert out.contains("20:00@")
+    assert !out.contains("can@")
+    stop(s)
+}
+
+test "the phantom sign counts the ticks since sleep and is kept in the world" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    set(s, "showPhantomIndicator", "true")
+    set(s, "phantomThresholdTicks", "150")
+    sky(s, 0i64, 0i64, 0.0f32, 0.0f32)
+    tick(s)
+    pass(s, 0i64, 149i64)
+    sky(s, 149i64, 13000i64, 0.0f32, 0.0f32)
+    assert !frame(s).contains("phantom@")
+    sky(s, 150i64, 13000i64, 0.0f32, 0.0f32)
+    tick(s)
+    assert frame(s).contains("phantom@")
+    // Not by day.
+    sky(s, 150i64, 6000i64, 0.0f32, 0.0f32)
+    assert !frame(s).contains("phantom@")
+    // Leaving after the save at 100 and coming back keeps the saved count.
+    marrow.sim_clear_world_info(s)
+    tick(s)
+    sky(s, 9000i64, 0i64, 0.0f32, 0.0f32)
+    tick(s)
+    assert awake(s) == 100u64
+    pass(s, 9000i64, 5i64)
+    assert awake(s) == 105u64
+    stop(s)
+}
+
+test "sleeping and dying start the count again, a jump or a pause adds nothing" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = world()
+    defer marrow.sim_close(move s)
+    start(s)
+    sky(s, 0i64, 0i64, 0.0f32, 0.0f32)
+    tick(s)
+    pass(s, 0i64, 10i64)
+    tick(s)
+    assert awake(s) == 10u64
+    sky(s, 100_000i64, 0i64, 0.0f32, 0.0f32)
+    tick(s)
+    assert awake(s) == 10u64
+    player(s, marrow.PLAYER_FLAG_SLEEPING)
+    tick(s)
+    assert awake(s) == 0u64
+    player(s, 0u32)
+    pass(s, 100_000i64, 10i64)
+    player(s, marrow.PLAYER_FLAG_DEAD)
+    tick(s)
+    assert awake(s) == 0u64
+    stop(s)
+}
+
+test "minutes of the day are written as hh:mm" {
+    assert clock_text(minute_of_day(0i64)) == "06:00"
+    assert clock_text(minute_of_day(18000i64)) == "00:00"
+    assert clock_text(minute_of_day(23999i64)) == "05:59"
+}
